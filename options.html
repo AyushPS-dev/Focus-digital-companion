@@ -17,6 +17,8 @@
   <main>
     <section class="panel">
       <h2>Goals & learning</h2>
+      <label>Active study topic (for YouTube topic-drift detection)</label>
+      <input id="activeStudyTopic" maxlength="160" placeholder="e.g. Binary Search Trees (leave blank to auto-anchor)" autocomplete="off">
       <label>Default study objective</label>
       <input id="objective" maxlength="160" placeholder="e.g. Study data structures" autocomplete="off">
       <label>Daily focus target (minutes)</label>
@@ -25,6 +27,12 @@
     <section class="panel">
       <h2>Selective YouTube policy</h2>
       <p class="muted">Enforced only while Scheduled Focus Lock is active. Educational videos are allowed; Shorts are blocked.</p>
+      <label>Edutainment content (e.g. popular science, info-entertainment)</label>
+      <select id="edutainment">
+        <option value="allow">Allow (subject to topic check)</option>
+        <option value="friction">Prompt with 5s Friction Check</option>
+        <option value="block">Block strictly</option>
+      </select>
       <label>Mixed content</label>
       <select id="mixed">
         <option value="block">Block by default</option>
@@ -40,6 +48,27 @@
         <option value="block">Block (recommended)</option>
         <option value="allow">Allow</option>
       </select>
+    </section>
+    <section class="panel">
+      <h2>AI classification & topic relevance</h2>
+      <label>AI Provider</label>
+      <select id="aiProvider">
+        <option value="local">Local Semantic Graph (Offline / No API key)</option>
+        <option value="gemini">Google Gemini Flash</option>
+        <option value="openai">OpenAI (GPT-4o-mini / compatible)</option>
+        <option value="groq">Groq (Llama 3.1 / fast inference)</option>
+      </select>
+      <div class="two">
+        <div>
+          <label>AI API Key</label>
+          <input id="aiApiKey" type="password" placeholder="Paste provider API key" autocomplete="off">
+        </div>
+        <div>
+          <label>Model override (optional)</label>
+          <input id="aiModel" type="text" placeholder="e.g. gemini-2.0-flash" autocomplete="off">
+        </div>
+      </div>
+      <p class="muted">Evaluates educational vs. distraction and detects valid prerequisites/sub-topics without false-blocking. Falls back to the local semantic graph when offline.</p>
     </section>
     <section class="panel">
       <h2>Scheduled focus & Focus Lock</h2>
@@ -61,10 +90,10 @@
       <p class="muted">Scheduled Focus Lock is the authority for YouTube blocking and protects settings during the window. Extensions cannot prevent native disable/uninstall actions.</p>
     </section>
     <section class="panel">
-      <h2>Backend (optional)</h2>
+      <h2>Custom backend (optional)</h2>
       <label>Classification API base URL</label>
       <input id="backend" type="url" placeholder="http://127.0.0.1:8000">
-      <p class="muted">External classification server URL (POST /classify). If empty, the local rule-based classifier runs automatically.</p>
+      <p class="muted">External classification server URL (POST /classify). Overrides built-in AI/local classifier if set.</p>
     </section>
     <section class="panel">
       <h2>Productivity analytics</h2>
@@ -84,6 +113,10 @@
         <div class="stat">
           <small>Completed</small>
           <strong id="completed">0</strong>
+        </div>
+        <div class="stat">
+          <small>Distractions saved</small>
+          <strong id="savedDistractions">0</strong>
         </div>
       </div>
       <div id="chart" class="chart"></div>

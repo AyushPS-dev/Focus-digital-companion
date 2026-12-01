@@ -4,25 +4,40 @@
 // System B: SCHEDULED FOCUS LOCK (Authority for content blocking & settings protection)
 // NEVER couple their states or lifecycles.
 
-importScripts("policy.js", "analytics.js");
+importScripts("policy.js", "analytics.js", "ai_classifier.js");
 
 const DEFAULTS = {
   objective: "",
+  activeStudyTopic: "",
   dailyTargetMinutes: 120,
   mixedPolicy: "block",
   uncertainPolicy: "block",
   failurePolicy: "block",
+  edutainmentPolicy: "allow",
   scheduleEnabled: false,
   scheduleStart: "18:00",
   scheduleEnd: "20:00",
   scheduleDays: [1, 2, 3, 4, 5],
   backendUrl: "",
+  aiProvider: "local",
+  aiApiKey: "",
+  aiModel: "",
   channelAllowlist: [],
   channelBlocklist: [],
   focusSession: null,
+  sessionContext: {
+    primaryTopic: "",
+    watchedVideoTitles: [],
+    approvedSubtopics: [],
+    updatedAt: 0
+  },
+  savedDistractions: 0,
+  classificationCache: {},
   history: [],
   lastKnownLockState: false
 };
+
+const videoCache = new FocusAIClassifier.VideoClassificationCache(chrome.storage.local);
 
 async function readState() {
   const d = await chrome.storage.local.get(DEFAULTS);
@@ -49,9 +64,6 @@ function scheduleIsActive(s, now = new Date()) {
   if (a === b) return days.includes(d);
   if (a < b) return days.includes(d) && cur >= a && cur < b;
   // Overnight schedule spanning midnight:
-  // e.g. 22:00 to 02:00 on Mon (d=1) means:
-  // - Mon 22:00..23:59: d=1 is in days, cur >= 22:00
-  // - Tue 00:00..01:59: (d+6)%7 = 1 is in days, cur < 02:00
   return (days.includes(d) && cur >= a) || (days.includes((d + 6) % 7) && cur < b);
 }
 
@@ -73,6 +85,8 @@ async function policyState(now = new Date()) {
     scheduledActive: lockActive,
     active: lockActive, // Compatibility alias for policy engine: blocking authority is lockActive
     session: s.focusSession,
+    sessionContext: s.sessionContext,
+    savedDistractions: s.savedDistractions || 0,
     settings: s,
     lockReason: lockActive
       ? "Scheduled Focus Lock is active"
@@ -115,6 +129,7 @@ async function reconcileScheduleState(now = new Date()) {
 async function sessionAction(action, objective) {
   const s = await readState();
   let x = s.focusSession;
+  let ctx = s.sessionContext || FocusAIClassifier.createDefaultSessionContext("");
   const now = Date.now();
 
   if (action === "start") {
@@ -131,6 +146,8 @@ async function sessionAction(action, objective) {
       status: "running",
       updatedAt: now
     };
+    const anchorTopic = sessionObjective || s.activeStudyTopic || "";
+    ctx = FocusAIClassifier.createDefaultSessionContext(anchorTopic);
   } else if (action === "pause") {
     if (!x || x.status !== "running") {
       throw new Error("No running study session to pause.");
@@ -166,70 +183,70 @@ async function sessionAction(action, objective) {
     }
     s.history = h.slice(0, 1000);
     x = null;
+    ctx = FocusAIClassifier.createDefaultSessionContext(s.activeStudyTopic || s.objective || "");
   } else {
     throw new Error(`Unknown session action: ${action}`);
   }
 
-  await chrome.storage.local.set({ focusSession: x, history: s.history || [] });
+  await chrome.storage.local.set({
+    focusSession: x,
+    sessionContext: ctx,
+    history: s.history || []
+  });
   // Notice: Stopwatch actions DO NOT broadcast policy changes because they do not affect Focus Lock!
   return policyState();
 }
 
 // ==================================================
-// SYSTEM B: SCHEDULED FOCUS LOCK - CONTENT CLASSIFICATION
+// SYSTEM B: SCHEDULED FOCUS LOCK - 3-LAYER CLASSIFICATION PIPELINE
 // Content blocking is enforced ONLY when Focus Lock is active.
-// When Focus Lock is inactive, all normal browsing & playback is allowed.
 // ==================================================
-async function classifyVideo(meta = {}, isShort = false) {
-  // Reconcile schedule state on demand
+async function classifyVideo(meta = {}, isShort = false, options = {}) {
+  const isWatchPage = options.isWatchPage !== false;
   await reconcileScheduleState();
   const p = await policyState();
-  const channel = meta.channel || "";
 
-  // 1. If Focus Lock is inactive: NORMAL BROWSING RESUMES UNRESTRICTED.
-  if (!p.lockActive) {
+  // Layer 1: Fast Metadata & Intent Prefilter (Zero-Latency)
+  const prefilter = focusPrefilterVideo({
+    active: p.lockActive,
+    meta,
+    isShort,
+    settings: p.settings
+  });
+  if (prefilter.handled) {
     return {
-      category: "INACTIVE",
-      decision: { action: "ALLOW", reason: "Focus Lock is inactive; normal playback allowed" },
-      source: "policy"
+      category: prefilter.category,
+      decision: prefilter.decision,
+      source: prefilter.source,
+      activeTopic: p.sessionContext?.primaryTopic || p.settings.activeStudyTopic || p.session?.objective || ""
     };
   }
 
-  // Focus Lock is ACTIVE: Enforce configured blocking policies.
+  const signals = prefilter.signals;
+  const rawCtx = p.sessionContext || FocusAIClassifier.createDefaultSessionContext("");
+  const effectiveTopic =
+    rawCtx.primaryTopic ||
+    p.session?.objective ||
+    p.settings.activeStudyTopic ||
+    p.settings.objective ||
+    "";
+  const effectiveCtx = {
+    ...rawCtx,
+    primaryTopic: effectiveTopic
+  };
 
-  // 2. Shorts rule precedes everything else during active lock
-  if (isShort) {
+  const topicHash = FocusAIClassifier.hashSessionTopic(effectiveCtx);
+
+  // Layer 2 Cache Lookup
+  const cached = await videoCache.get(signals.videoId, topicHash, signals.url);
+  if (cached) {
     return {
-      category: "SHORTS",
-      decision: {
-        action: "BLOCK",
-        reason: "All YouTube Shorts are blocked while Focus Lock is active, including educational Shorts"
-      },
-      source: "policy"
+      ...cached,
+      activeTopic: effectiveCtx.primaryTopic
     };
   }
 
-  // 3. Channel blocklist
-  const blocklist = p.settings.channelBlocklist || [];
-  if (channel && blocklist.some(c => String(c).trim().toLowerCase() === channel.trim().toLowerCase())) {
-    return {
-      category: "BLOCKLISTED",
-      decision: { action: "BLOCK", reason: `Channel "${channel}" is on your blocklist` },
-      source: "channel_blocklist"
-    };
-  }
-
-  // 4. Channel allowlist (long-form only, cannot override Shorts)
-  const allowlist = p.settings.channelAllowlist || [];
-  if (channel && allowlist.some(c => String(c).trim().toLowerCase() === channel.trim().toLowerCase())) {
-    return {
-      category: "ALLOWLISTED",
-      decision: { action: "ALLOW", reason: `Channel "${channel}" is on your allowlist` },
-      source: "channel_allowlist"
-    };
-  }
-
-  // 5. Backend AI / classification endpoint if configured
+  // Custom Backend AI endpoint if configured
   const backend = (p.settings.backendUrl || "").trim().replace(/\/+$/, "");
   if (backend) {
     const controller = new AbortController();
@@ -239,13 +256,16 @@ async function classifyVideo(meta = {}, isShort = false) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          url: meta.url || "",
-          videoId: meta.videoId || "",
-          title: meta.title || "",
-          channel: meta.channel || "",
-          description: meta.description || "",
+          url: signals.url,
+          videoId: signals.videoId,
+          title: signals.title,
+          channel: signals.channel,
+          description: signals.descriptionSnippet,
+          transcriptSnippet: signals.transcriptSnippet,
+          categoryId: signals.categoryId,
           isShort: !!isShort,
-          objective: p.session?.objective || p.settings.objective || ""
+          objective: effectiveCtx.primaryTopic,
+          sessionContext: effectiveCtx
         }),
         signal: controller.signal
       });
@@ -257,7 +277,7 @@ async function classifyVideo(meta = {}, isShort = false) {
 
       const json = await resp.json();
       const cat = String(json.category || "").toUpperCase();
-      if (!["EDUCATIONAL", "ENTERTAINMENT", "MIXED", "UNCERTAIN"].includes(cat)) {
+      if (!["EDUCATIONAL", "CORE_EDUCATIONAL", "EDUTAINMENT", "ENTERTAINMENT", "DISTRACTION", "MIXED", "UNCERTAIN", "TOPIC_DRIFT"].includes(cat)) {
         throw new Error(`Unexpected category: "${cat}"`);
       }
 
@@ -265,13 +285,22 @@ async function classifyVideo(meta = {}, isShort = false) {
         active: p.lockActive,
         isShort: !!isShort,
         category: cat,
+        topicRelevance: json.topicRelevance || null,
         settings: p.settings,
         failed: false,
-        channel
+        channel: signals.channel
       });
       if (json.reason) decision.reason = json.reason;
 
-      return { category: cat, decision, source: "backend_ai" };
+      const result = {
+        category: cat,
+        topicRelevance: json.topicRelevance || null,
+        inferredTopic: json.inferredTopic || FocusAIClassifier.extractTopicFromTitle(signals.title),
+        decision,
+        source: "backend_ai"
+      };
+      await videoCache.set(signals.videoId, topicHash, result, signals.url);
+      return { ...result, activeTopic: effectiveCtx.primaryTopic };
     } catch (err) {
       clearTimeout(timeout);
       const decision = focusEvaluatePolicy({
@@ -279,28 +308,82 @@ async function classifyVideo(meta = {}, isShort = false) {
         isShort: !!isShort,
         settings: p.settings,
         failed: true,
-        channel
+        channel: signals.channel
       });
       return {
         category: "FAILURE",
         decision,
         source: "backend_failure_fallback",
-        error: err.message
+        error: err.message,
+        activeTopic: effectiveCtx.primaryTopic
       };
     }
   }
 
-  // 6. Local heuristic classifier (no backend configured)
-  const cat = focusMockClassify(meta);
+  // Layer 2: Dual-Stage AI Classification (LLM if configured on watch page, with local semantic fallback)
+  let semanticResult = null;
+  let source = "local_semantic";
+
+  const hasLLM =
+    isWatchPage &&
+    p.settings.aiProvider &&
+    p.settings.aiProvider !== "local" &&
+    String(p.settings.aiApiKey || "").trim().length > 0;
+
+  if (hasLLM) {
+    try {
+      semanticResult = await FocusAIClassifier.callLLMProvider({
+        meta: signals,
+        sessionContext: effectiveCtx,
+        settings: p.settings
+      });
+      source = `ai_${p.settings.aiProvider}`;
+    } catch {
+      semanticResult = null;
+    }
+  }
+
+  if (!semanticResult) {
+    semanticResult = FocusAIClassifier.evaluateTopicRelevanceLocal({
+      meta: signals,
+      tier: prefilter.tier,
+      sessionContext: effectiveCtx,
+      settings: p.settings
+    });
+  }
+
   const decision = focusEvaluatePolicy({
     active: p.lockActive,
     isShort: !!isShort,
-    category: cat,
+    category: semanticResult.contentType,
+    topicRelevance: semanticResult.topicRelevance,
     settings: p.settings,
     failed: false,
-    channel
+    channel: signals.channel
   });
-  return { category: cat, decision, source: "local_mock" };
+
+  if (semanticResult.reason && decision.action !== "BLOCK") {
+    decision.reason = semanticResult.reason;
+  }
+
+  // Update rolling Session Context on allowed watch-page videos (auto-anchors if empty)
+  let updatedTopic = effectiveCtx.primaryTopic;
+  if (isWatchPage && decision.action === "ALLOW") {
+    const nextCtx = FocusAIClassifier.updateSessionContextWithAllowedVideo(effectiveCtx, signals.title);
+    updatedTopic = nextCtx.primaryTopic;
+    await chrome.storage.local.set({ sessionContext: nextCtx });
+  }
+
+  const finalResult = {
+    category: semanticResult.contentType,
+    topicRelevance: semanticResult.topicRelevance,
+    inferredTopic: semanticResult.inferredTopic,
+    decision,
+    source
+  };
+
+  await videoCache.set(signals.videoId, topicHash, finalResult, signals.url);
+  return { ...finalResult, activeTopic: updatedTopic };
 }
 
 // Lifecycle listeners
@@ -315,12 +398,8 @@ chrome.runtime.onInstalled.addListener(async () => {
 
 chrome.runtime.onStartup.addListener(async () => {
   chrome.alarms.create("focus-schedule", { periodInMinutes: 1 });
-
-  // Reconcile schedule state immediately on browser startup
   await reconcileScheduleState();
 
-  // Handle browser restart for Study Stopwatch: reconcile running session
-  // so elapsed time does not accumulate while browser was closed.
   const s = await readState();
   if (s.focusSession && s.focusSession.status === "running") {
     const x = s.focusSession;
@@ -336,10 +415,8 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.alarms.onAlarm.addListener(async alarm => {
   if (alarm.name === "focus-schedule") {
-    // 1. Reconcile schedule active state and broadcast if transitioned
     await reconcileScheduleState();
 
-    // 2. Update stopwatch session heartbeat if active
     const s = await readState();
     if (s.focusSession && s.focusSession.status === "running") {
       s.focusSession.updatedAt = Date.now();
@@ -359,6 +436,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
       const analytics = computeFocusAnalytics({
         history: s.history || [],
         currentSession: s.focusSession,
+        savedDistractions: s.savedDistractions || 0,
         now: Date.now()
       });
       return {
@@ -374,8 +452,50 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
       return { ok: true, ...p };
     }
 
+    if (m.type === "SET_STUDY_TOPIC") {
+      const topic = String(m.topic || "").trim().slice(0, 160);
+      const s = await readState();
+      const nextCtx = FocusAIClassifier.createDefaultSessionContext(topic);
+      await chrome.storage.local.set({
+        activeStudyTopic: topic,
+        sessionContext: nextCtx
+      });
+      await broadcastPolicyChange();
+      return { ok: true, activeStudyTopic: topic, sessionContext: nextCtx };
+    }
+
+    if (m.type === "APPROVE_SUBTOPIC") {
+      const s = await readState();
+      const rawCtx = s.sessionContext || FocusAIClassifier.createDefaultSessionContext(s.activeStudyTopic || s.session?.objective || "");
+      const nextCtx = FocusAIClassifier.addApprovedSubtopic(rawCtx, m.subtopic || m.title, m.title || "");
+      await chrome.storage.local.set({ sessionContext: nextCtx });
+
+      // Cache approval for this video under updated topicHash
+      const newHash = FocusAIClassifier.hashSessionTopic(nextCtx);
+      if (m.videoId) {
+        await videoCache.set(m.videoId, newHash, {
+          category: "CORE_EDUCATIONAL",
+          topicRelevance: "B",
+          inferredTopic: m.subtopic || m.title || "",
+          decision: { action: "ALLOW", reason: "Approved by user for current study session" },
+          source: "user_approved"
+        }, m.url || "");
+      }
+      await broadcastPolicyChange();
+      return { ok: true, sessionContext: nextCtx };
+    }
+
+    if (m.type === "LOG_SAVED_DISTRACTION") {
+      const s = await readState();
+      const nextCount = (Number(s.savedDistractions) || 0) + 1;
+      await chrome.storage.local.set({ savedDistractions: nextCount });
+      return { ok: true, savedDistractions: nextCount };
+    }
+
     if (m.type === "CLASSIFY") {
-      const res = await classifyVideo(m.meta || {}, !!m.isShort);
+      const res = await classifyVideo(m.meta || {}, !!m.isShort, {
+        isWatchPage: m.isWatchPage !== false
+      });
       return { ok: true, ...res };
     }
 
@@ -393,18 +513,30 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
 
       const old = await readState();
       const v = m.settings || {};
+      const nextTopic = typeof v.activeStudyTopic === "string"
+        ? v.activeStudyTopic.trim().slice(0, 160)
+        : (old.activeStudyTopic || "");
+
       const next = {
         ...old,
         ...v,
+        activeStudyTopic: nextTopic,
         dailyTargetMinutes: Math.max(5, Math.min(1440, Number(v.dailyTargetMinutes) || 120)),
         scheduleDays: Array.isArray(v.scheduleDays)
           ? v.scheduleDays.map(Number).filter(n => n >= 0 && n <= 6)
           : [1, 2, 3, 4, 5],
-        backendUrl: String(v.backendUrl || "").trim()
+        backendUrl: String(v.backendUrl || "").trim(),
+        aiProvider: String(v.aiProvider || "local").trim().toLowerCase(),
+        aiApiKey: String(v.aiApiKey || "").trim(),
+        aiModel: String(v.aiModel || "").trim(),
+        edutainmentPolicy: ["allow", "friction", "block"].includes(v.edutainmentPolicy) ? v.edutainmentPolicy : "allow"
       };
-      await chrome.storage.local.set(next);
 
-      // Reconcile against newly saved schedule
+      if (nextTopic !== (old.activeStudyTopic || "")) {
+        next.sessionContext = FocusAIClassifier.createDefaultSessionContext(nextTopic);
+      }
+
+      await chrome.storage.local.set(next);
       await reconcileScheduleState();
       const updated = await policyState();
       return { ok: true, ...updated };

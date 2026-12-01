@@ -1,6 +1,18 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { focusMockClassify, focusEvaluatePolicy } = require("../policy.js");
+const {
+  focusMockClassify,
+  focusEvaluatePolicy,
+  classifyContentTier,
+  focusPrefilterVideo
+} = require("../policy.js");
+const {
+  hashSessionTopic,
+  createDefaultSessionContext,
+  addApprovedSubtopic,
+  evaluateTopicRelevanceLocal,
+  VideoClassificationCache
+} = require("../ai_classifier.js");
 
 test("policy: Educational video on current study objective is allowed", () => {
   const meta = {
@@ -229,4 +241,165 @@ test("policy: When focus is inactive, all videos and shorts are allowed", () => 
   });
   assert.equal(videoDecision.action, "ALLOW");
   assert.match(videoDecision.reason, /inactive/i);
+});
+
+test("3-layer: Educational vs Non-educational tier classification and clickbait prefilter", () => {
+  const coreEdu = classifyContentTier({
+    title: "Binary Search Trees - Full Lecture",
+    channel: "Abdul Bari",
+    descriptionSnippet: "Learn BST insertion and deletion algorithms",
+    categoryId: "27"
+  });
+  assert.equal(coreEdu, "CORE_EDUCATIONAL");
+
+  const edutainment = classifyContentTier({
+    title: "Why No One Can Solve This Math Problem",
+    channel: "Veritasium",
+    descriptionSnippet: "Exploring the Collatz conjecture"
+  });
+  assert.equal(edutainment, "EDUTAINMENT");
+
+  const clickbait = focusPrefilterVideo({
+    active: true,
+    isShort: false,
+    meta: {
+      videoId: "cb123",
+      title: "I Survived 24 Hours In A Haunted Mansion!",
+      channel: "VloggerX",
+      categoryId: "24"
+    }
+  });
+  assert.equal(clickbait.handled, true);
+  assert.equal(clickbait.category, "DISTRACTION");
+  assert.equal(clickbait.decision.action, "BLOCK");
+
+  const strictEdutainment = focusEvaluatePolicy({
+    active: true,
+    isShort: false,
+    category: "EDUTAINMENT",
+    settings: { edutainmentPolicy: "block" }
+  });
+  assert.equal(strictEdutainment.action, "BLOCK");
+});
+
+test("3-layer: Prerequisite and adjacent sub-topic allowance without false positives", () => {
+  const sessionContext = {
+    primaryTopic: "Binary Search Trees",
+    watchedVideoTitles: ["Binary Search Tree Insertion & Traversal"],
+    approvedSubtopics: []
+  };
+
+  // Switching to Recursion or C++ Pointers while studying Binary Search Trees
+  const recursionResult = evaluateTopicRelevanceLocal({
+    meta: {
+      videoId: "rec1",
+      title: "Recursion Explained Simply",
+      channel: "freeCodeCamp.org",
+      descriptionSnippet: "Understanding base cases and recursive call stacks"
+    },
+    tier: "CORE_EDUCATIONAL",
+    sessionContext
+  });
+  assert.equal(recursionResult.topicRelevance, "B");
+
+  const recursionDecision = focusEvaluatePolicy({
+    active: true,
+    isShort: false,
+    category: recursionResult.contentType,
+    topicRelevance: recursionResult.topicRelevance
+  });
+  assert.equal(recursionDecision.action, "ALLOW");
+
+  const pointersResult = evaluateTopicRelevanceLocal({
+    meta: {
+      videoId: "ptr1",
+      title: "C++ Pointers and Memory Allocation Tutorial",
+      channel: "TheCherno",
+      descriptionSnippet: "How pointers work in C++"
+    },
+    tier: "CORE_EDUCATIONAL",
+    sessionContext
+  });
+  assert.equal(pointersResult.topicRelevance, "B");
+});
+
+test("3-layer: Educational topic drift triggers Friction Overlay and approval persists", () => {
+  const sessionContext = createDefaultSessionContext("Binary Search Trees");
+
+  const driftResult = evaluateTopicRelevanceLocal({
+    meta: {
+      videoId: "hist1",
+      title: "The Fall of the Roman Empire - Full Documentary",
+      channel: "HistoryMatters",
+      descriptionSnippet: "World history lecture on ancient Rome"
+    },
+    tier: "CORE_EDUCATIONAL",
+    sessionContext
+  });
+  assert.equal(driftResult.topicRelevance, "C");
+
+  const frictionDecision = focusEvaluatePolicy({
+    active: true,
+    isShort: false,
+    category: driftResult.contentType,
+    topicRelevance: driftResult.topicRelevance
+  });
+  assert.equal(frictionDecision.action, "FRICTION");
+
+  // User clicks [Yes, Add to Session Topic]
+  const updatedContext = addApprovedSubtopic(
+    sessionContext,
+    driftResult.inferredTopic,
+    "The Fall of the Roman Empire - Full Documentary"
+  );
+  const reEvaluated = evaluateTopicRelevanceLocal({
+    meta: {
+      videoId: "hist1",
+      title: "The Fall of the Roman Empire - Full Documentary",
+      channel: "HistoryMatters",
+      descriptionSnippet: "World history lecture on ancient Rome"
+    },
+    tier: "CORE_EDUCATIONAL",
+    sessionContext: updatedContext
+  });
+  assert.equal(reEvaluated.topicRelevance, "B");
+});
+
+test("3-layer: VideoClassificationCache hits for evaluated videoIds and respects topicHash", async () => {
+  const storeData = {};
+  const mockStorage = {
+    async get(defaults) {
+      const res = {};
+      for (const k of Object.keys(defaults)) {
+        res[k] = storeData[k] !== undefined ? storeData[k] : defaults[k];
+      }
+      return res;
+    },
+    async set(items) {
+      Object.assign(storeData, items);
+    }
+  };
+
+  const cache = new VideoClassificationCache(mockStorage);
+  const ctx1 = createDefaultSessionContext("Binary Search Trees");
+  const hash1 = hashSessionTopic(ctx1);
+
+  assert.equal(await cache.get("vid_bst_1", hash1), null);
+
+  await cache.set("vid_bst_1", hash1, {
+    category: "CORE_EDUCATIONAL",
+    topicRelevance: "A",
+    decision: { action: "ALLOW", reason: "On-topic" }
+  });
+
+  const hit = await cache.get("vid_bst_1", hash1);
+  assert.ok(hit);
+  assert.equal(hit.cached, true);
+  assert.equal(hit.decision.action, "ALLOW");
+
+  // Changing study topic produces a different hash -> cache miss
+  const ctx2 = createDefaultSessionContext("Organic Chemistry");
+  const hash2 = hashSessionTopic(ctx2);
+  assert.notEqual(hash1, hash2);
+  assert.equal(await cache.get("vid_bst_1", hash2), null);
 });

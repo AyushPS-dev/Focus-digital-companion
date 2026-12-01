@@ -46,7 +46,7 @@ function getActiveOverlapMs(session, windowStart, windowEnd) {
 /**
  * Computes all analytics metrics from history and optional active session.
  */
-function computeFocusAnalytics({ history = [], currentSession = null, now = Date.now() }) {
+function computeFocusAnalytics({ history = [], currentSession = null, savedDistractions = 0, now = Date.now() }) {
   const todayStart = getStartOfDay(now);
   const weekStart = getStartOfWeek(now);
 
@@ -120,6 +120,7 @@ function computeFocusAnalytics({ history = [], currentSession = null, now = Date
     completedCount,
     averageCompletedMinutes: Math.round(averageCompletedMs / 60000),
     averageCompletedMs,
+    savedDistractions: Number(savedDistractions) || 0,
     chartDays
   };
 }

@@ -19,10 +19,11 @@ let isLockActive = false;
 const esc = s =>
   String(s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
-function renderAnalytics(history = [], currentSession = null) {
+function renderAnalytics(history = [], currentSession = null, savedDistractions = 0) {
   const metrics = computeFocusAnalytics({
     history,
     currentSession,
+    savedDistractions,
     now: Date.now()
   });
 
@@ -30,6 +31,7 @@ function renderAnalytics(history = [], currentSession = null) {
   $("week").textContent = `${metrics.weekMinutes}m`;
   $("average").textContent = `${metrics.averageCompletedMinutes}m`;
   $("completed").textContent = String(metrics.completedCount);
+  $("savedDistractions").textContent = String(metrics.savedDistractions);
 
   // Render 7-day activity chart
   const maxMinutes = Math.max(30, ...metrics.chartDays.map(d => d.minutes));
@@ -68,9 +70,13 @@ function renderAnalytics(history = [], currentSession = null) {
 function updateLockStateUI(locked) {
   isLockActive = !!locked;
   const lockProtectedInputs = [
+    $("edutainment"),
     $("mixed"),
     $("uncertain"),
     $("failure"),
+    $("aiProvider"),
+    $("aiApiKey"),
+    $("aiModel"),
     $("enabled"),
     $("startTime"),
     $("endTime"),
@@ -79,7 +85,7 @@ function updateLockStateUI(locked) {
   ];
 
   lockProtectedInputs.forEach(el => {
-    el.disabled = isLockActive;
+    if (el) el.disabled = isLockActive;
   });
 
   $("save").disabled = isLockActive;
@@ -100,11 +106,16 @@ async function load() {
   if (!r.ok) throw new Error(r.error || "Failed to load state");
 
   saved = r.settings || {};
+  $("activeStudyTopic").value = saved.activeStudyTopic || "";
   $("objective").value = saved.objective || "";
   $("target").value = saved.dailyTargetMinutes || 120;
+  $("edutainment").value = saved.edutainmentPolicy || "allow";
   $("mixed").value = saved.mixedPolicy || "block";
   $("uncertain").value = saved.uncertainPolicy || "block";
   $("failure").value = saved.failurePolicy || "block";
+  $("aiProvider").value = saved.aiProvider || "local";
+  $("aiApiKey").value = saved.aiApiKey || "";
+  $("aiModel").value = saved.aiModel || "";
   $("enabled").checked = !!saved.scheduleEnabled;
   $("startTime").value = saved.scheduleStart || "18:00";
   $("endTime").value = saved.scheduleEnd || "20:00";
@@ -116,7 +127,7 @@ async function load() {
   });
 
   updateLockStateUI(r.lockActive);
-  renderAnalytics(r.history || [], r.session || null);
+  renderAnalytics(r.history || [], r.session || null, r.savedDistractions || 0);
 }
 
 $("save").onclick = async () => {
@@ -128,11 +139,16 @@ $("save").onclick = async () => {
 
   const v = {
     ...saved,
+    activeStudyTopic: $("activeStudyTopic").value.trim(),
     objective: $("objective").value.trim(),
     dailyTargetMinutes: Number($("target").value) || 120,
+    edutainmentPolicy: $("edutainment").value,
     mixedPolicy: $("mixed").value,
     uncertainPolicy: $("uncertain").value,
     failurePolicy: $("failure").value,
+    aiProvider: $("aiProvider").value,
+    aiApiKey: $("aiApiKey").value.trim(),
+    aiModel: $("aiModel").value.trim(),
     scheduleEnabled: $("enabled").checked,
     scheduleStart: $("startTime").value,
     scheduleEnd: $("endTime").value,

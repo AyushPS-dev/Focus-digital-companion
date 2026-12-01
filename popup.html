@@ -17,6 +17,11 @@
   </header>
   <main>
     <section class="panel">
+      <label for="studyTopic">Active study topic (YouTube relevance anchor)</label>
+      <div class="actions" style="margin-top:0;flex-wrap:nowrap">
+        <input id="studyTopic" maxlength="160" placeholder="Auto-anchors or type e.g. Binary Search Trees" autocomplete="off">
+        <button id="setTopic" type="button" style="white-space:nowrap">Set</button>
+      </div>
       <label for="objective">Today's study objective</label>
       <input id="objective" maxlength="160" placeholder="e.g. Revise calculus" autocomplete="off">
       <div id="timer" class="timer">00:00:00</div>
@@ -28,7 +33,7 @@
         <button id="finish" class="danger" hidden>Finish</button>
       </div>
     </section>
-    <div class="stats">
+    <div class="stats" style="grid-template-columns:repeat(3,minmax(0,1fr))">
       <div class="stat">
         <small>Today's focus</small>
         <strong id="today">0m</strong>
@@ -37,8 +42,12 @@
         <small>Completed</small>
         <strong id="completed">0</strong>
       </div>
+      <div class="stat">
+        <small>Saved</small>
+        <strong id="saved">0</strong>
+      </div>
     </div>
-    <p class="footnote">All Shorts are blocked while Focus Lock is active. The local classifier is not production AI.</p>
+    <p class="footnote">All Shorts are blocked while Focus Lock is active. Topic relevance uses your AI provider or local semantic graph.</p>
     <div id="notice"></div>
     <nav>
       <a href="options.html" target="_blank">Settings & analytics ↗</a>
